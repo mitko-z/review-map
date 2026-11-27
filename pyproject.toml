@@ -30,6 +30,9 @@ python = "review_map.adapters.python:PythonAdapter"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"review_map.report" = ["assets/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 norecursedirs = ["fixtures"]
