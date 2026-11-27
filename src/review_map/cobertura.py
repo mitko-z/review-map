@@ -100,13 +100,16 @@ def _splits(candidate: str, tree_paths: set[str]) -> Iterable[tuple[str, str]]:
             yield "/".join(parts[:-k]), tail
 
 
-def map_report_paths(report: CoberturaReport, tree_paths: set[str], local_root: str) -> tuple[dict[str, str], list[str]]:
-    """Return (report file name -> repository path, unmatched report file names)."""
-    splits = {name: {pair for cand in _candidates(name, report.sources) for pair in _splits(cand, tree_paths)}
-              for name in report.classes}
+def map_report_paths(names: Iterable[str], sources: Sequence[str], tree_paths: set[str],
+                     local_root: str) -> tuple[dict[str, str], list[str]]:
+    """Map file names as written in a report (relative to one of ``sources`` or absolute) onto repository paths.
+
+    Returns (report file name -> repository path, unmatched report file names)."""
+    splits = {name: {pair for cand in _candidates(name, sources) for pair in _splits(cand, tree_paths)}
+              for name in names}
     votes = Counter(root for pairs in splits.values() for root in {r for r, _ in pairs})
     if not votes:
-        return {}, sorted(report.classes)
+        return {}, sorted(splits)
     local = local_root.casefold()
     best = max(votes, key=lambda r: (votes[r], r.casefold() == local, -len(r), r))
     mapping, unmatched = {}, []
@@ -141,7 +144,7 @@ def load_coverage(reports: Sequence[Path], snapshot: Snapshot, analyzed: Iterabl
     unmatched: list[str] = []
     for report_path in reports:
         report = parse_cobertura(report_path)
-        mapping, missing = map_report_paths(report, tree_paths, root)
+        mapping, missing = map_report_paths(report.classes, report.sources, tree_paths, root)
         unmatched.extend(missing)
         for name, path in mapping.items():
             merged = hits.setdefault(path, {})

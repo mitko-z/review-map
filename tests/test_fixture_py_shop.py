@@ -129,7 +129,8 @@ def test_coverage_is_available_for_both_revisions_and_mutation_is_not(report):
     [python] = report.data["availability"]
     metrics = {m["name"]: m for m in python["metrics"]}
     assert metrics["coverage (head)"]["available"] and metrics["coverage (merge-base)"]["available"]
-    assert (metrics["mutation"]["available"], metrics["mutation"]["detail"]) == (False, "no mutation data")
+    for row in ("mutation (head)", "mutation (merge-base)"):
+        assert (metrics[row]["available"], metrics[row]["detail"]) == (False, "no mutation data")
 
 
 def test_console_script_produces_the_same_report(py_shop, report, tmp_path):

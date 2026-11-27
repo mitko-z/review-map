@@ -396,7 +396,7 @@
     return { text: "n/a: " + (has(s.complexity) ? s.note || "no coverage data" : "complexity unavailable"), cls: "na" };
   };
   const mutationCell = (s) => (s.mutation && has(s.mutation.score)
-    ? { text: pct(s.mutation.score) + " (" + s.mutation.killed + "/" + s.mutation.total + " killed)" }
+    ? { text: pct(s.mutation.score) + " (" + s.mutation.detected + "/" + s.mutation.valid + " detected)" }
     : { text: (s.mutation && s.mutation.note) || "no mutation data", cls: "na" });
 
   function functionDetails(n) {
@@ -652,8 +652,10 @@
       for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return b[i] - a[i];
       return x.id < y.id ? -1 : 1;
     });
+    const withMutation = data.meta.mutation.head.length > 0;
     const body = fns.slice(0, LIST_LIMIT).map((n) => {
       const a = n.after || {};
+      const m = a.mutation || {};
       const problem = n.problems.some(isProblem);
       return el("tr", { class: "clickable" + (!problem && n.problems.length ? " dim" : ""), onclick: () => reveal(n.id) },
         el("td", { class: "mono", text: n.label }),
@@ -662,10 +664,14 @@
         el("td", { class: "num", text: pairText(n, "complexity", String) }),
         el("td", { class: "num", text: pairText(n, "coverage", pct), title: a.note || null }),
         el("td", { class: "num" + (has(a.crap) && a.crap > THRESHOLD ? " bad" : ""), text: pairText(n, "crap", fixed), title: a.note || null }),
+        withMutation ? el("td", { class: "num" + (has(m.score) ? "" : " na"), text: has(m.score) ? pct(m.score) : "n/a",
+          title: has(m.score) ? m.detected + "/" + m.valid + " detected" : m.note || null }) : null,
         el("td", {}, problem ? el("span", { class: "state problem", text: "CRAP > " + THRESHOLD }) : null,
           n.worse ? el("span", { class: "badge worse", text: "\u25B2 worse" }) : null));
     });
-    const parts = [table(["Function", "Location", "Status", "Complexity", "Coverage", "CRAP", "Flags"], body, [3, 4, 5])];
+    const headers = ["Function", "Location", "Status", "Complexity", "Coverage", "CRAP"]
+      .concat(withMutation ? ["Mutation"] : [], ["Flags"]);
+    const parts = [table(headers, body, withMutation ? [3, 4, 5, 6] : [3, 4, 5])];
     if (fns.length > LIST_LIMIT) parts.push(el("p", { class: "empty", text: (fns.length - LIST_LIMIT) + " more not shown." }));
     box.replaceChildren(...parts);
   }
@@ -683,6 +689,11 @@
     if (unmatched.length) {
       parts.push(el("p", { class: "hint", text: plural(unmatched.length, "coverage report entry", "coverage report entries")
         + " did not match a file of the head revision (outside the repository, deleted, or ambiguous), e.g. " + unmatched.slice(0, 5).join(", ") }));
+    }
+    const mutUnmatched = data.meta.mutation.unmatched;
+    if (mutUnmatched.length) {
+      parts.push(el("p", { class: "hint", text: plural(mutUnmatched.length, "mutation report file", "mutation report files")
+        + " did not match a file of the head revision, e.g. " + mutUnmatched.slice(0, 5).join(", ") }));
     }
     box.replaceChildren(...parts);
   }

@@ -27,7 +27,7 @@ def test_ci_checkout_root_is_inferred_for_relative_file_names(tmp_path):
     report = parse_cobertura(write(tmp_path, cobertura(["/home/ci/work/repo/src"], {
         "pkg/a.py": {1: 1}, "pkg/b.py": {1: 0}, "pkg/gone.py": {1: 1}})))
     tree = {"src/pkg/a.py", "src/pkg/b.py", "gone.py"}
-    mapping, unmatched = map_report_paths(report, tree, "C:/local/clone")
+    mapping, unmatched = map_report_paths(report.classes, report.sources, tree, "C:/local/clone")
     assert mapping == {"pkg/a.py": "src/pkg/a.py", "pkg/b.py": "src/pkg/b.py"}
     assert unmatched == ["pkg/gone.py"]
 
@@ -36,12 +36,14 @@ def test_absolute_windows_file_names_and_method_level_duplicates(tmp_path):
     report = parse_cobertura(write(tmp_path, cobertura(
         ["D:\\a\\1\\s\\"], {"D:\\a\\1\\s\\Lib\\Calc.cs": {3: 2, 4: 0}}, methods={3: 2})))
     assert report.classes == {"D:/a/1/s/Lib/Calc.cs": {3: 2, 4: 0}}
-    assert map_report_paths(report, {"Lib/Calc.cs"}, "C:/x") == ({"D:/a/1/s/Lib/Calc.cs": "Lib/Calc.cs"}, [])
+    assert map_report_paths(report.classes, report.sources, {"Lib/Calc.cs"}, "C:/x") == (
+        {"D:/a/1/s/Lib/Calc.cs": "Lib/Calc.cs"}, [])
 
 
 def test_ambiguous_entries_are_not_guessed(tmp_path):
     report = parse_cobertura(write(tmp_path, cobertura(["/r/src", "/r/tests"], {"conftest.py": {1: 1}, "app.py": {1: 1}})))
-    mapping, unmatched = map_report_paths(report, {"src/conftest.py", "tests/conftest.py", "src/app.py"}, "/r")
+    mapping, unmatched = map_report_paths(report.classes, report.sources,
+                                          {"src/conftest.py", "tests/conftest.py", "src/app.py"}, "/r")
     assert mapping == {"app.py": "src/app.py"} and unmatched == ["conftest.py"]
 
 

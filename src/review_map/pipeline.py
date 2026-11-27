@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from review_map.adapters.base import AdapterFailure, LanguageAdapter, load_adapters
@@ -15,6 +15,7 @@ from review_map.gitio import Revisions, load_revisions
 from review_map.layering import Violation, check_layering
 from review_map.metrics import Metrics, function_metrics
 from review_map.model import CodeModel
+from review_map.mutation import MutationData, MutationScore, load_mutation, mutation_scores
 
 
 @dataclass(frozen=True)
@@ -40,10 +41,16 @@ class Analysis:
     base_metrics: dict[str, dict[str, Metrics]]  # merge-base path -> qualname -> metrics
     head_metrics: dict[str, dict[str, Metrics]]  # head path -> qualname -> metrics
     unanalyzed: list[Unanalyzed]  # changed files no adapter analyzed
+    mutation: MutationData | None = None
+    base_mutation: MutationData | None = None
+    # path -> (file score, qualname -> score), for the merge-base and head revisions
+    base_mutation_scores: dict[str, tuple[MutationScore, dict[str, MutationScore]]] = field(default_factory=dict)
+    head_mutation_scores: dict[str, tuple[MutationScore, dict[str, MutationScore]]] = field(default_factory=dict)
 
 
 def run_analysis(repo: Path, base_ref: str, head_ref: str, config: Config,
-                 coverage: Sequence[Path] = (), base_coverage: Sequence[Path] = ()) -> Analysis:
+                 coverage: Sequence[Path] = (), base_coverage: Sequence[Path] = (),
+                 mutation: Sequence[Path] = (), base_mutation: Sequence[Path] = ()) -> Analysis:
     revs = load_revisions(repo, base_ref, head_ref)
     adapters, failures = load_adapters()
     base = build_model(revs.base, adapters, config.exclude)
@@ -52,11 +59,16 @@ def run_analysis(repo: Path, base_ref: str, head_ref: str, config: Config,
     violations = check_layering(base, head, diff.base_paths, config)
     head_cov = load_coverage(coverage, revs.head, head.files, revs.root)
     base_cov = load_coverage(base_coverage, revs.base, base.files, revs.root)
+    head_mut = load_mutation(mutation, revs.head, head.files, revs.root)
+    base_mut = load_mutation(base_mutation, revs.base, base.files, revs.root)
     return Analysis(
         revs, config, adapters, failures, base, head, diff, violations, head_cov, base_cov,
         {path: function_metrics(model, base_cov) for path, model in base.files.items()},
         {path: function_metrics(model, head_cov) for path, model in head.files.items()},
         unanalyzed_changes(revs, base, head, config),
+        head_mut, base_mut,
+        {path: mutation_scores(model, base_mut) for path, model in base.files.items()},
+        {path: mutation_scores(model, head_mut) for path, model in head.files.items()},
     )
 
 

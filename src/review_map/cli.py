@@ -10,6 +10,7 @@ from review_map import __version__
 from review_map.cobertura import CoverageError
 from review_map.config import ConfigError, load_config
 from review_map.gitio import GitError
+from review_map.mutation import MutationError
 from review_map.pipeline import run_analysis
 from review_map.report import build_report, render_html
 
@@ -29,6 +30,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Cobertura XML coverage report(s) produced for the head commit")
     parser.add_argument("--base-coverage", nargs="+", action="extend", type=Path, default=[], metavar="PATH",
                         help="Cobertura XML coverage report(s) produced for the merge-base commit")
+    parser.add_argument("--mutation", nargs="+", action="extend", type=Path, default=[], metavar="PATH",
+                        help="optional mutation-testing-elements JSON report(s) (e.g. Stryker) for the head commit")
+    parser.add_argument("--base-mutation", nargs="+", action="extend", type=Path, default=[], metavar="PATH",
+                        help="optional mutation-testing-elements JSON report(s) for the merge-base commit")
     parser.add_argument("--config", type=Path, default=None, help="review-map.json configuration file")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
@@ -53,6 +58,8 @@ def _summary_lines(report: dict) -> list[str]:
         if "coverage (head)" in details:
             lines.append(f"  coverage      {lang['language']}: head {details['coverage (head)']}; "
                          f"merge-base {details['coverage (merge-base)']}")
+            lines.append(f"  mutation      {lang['language']}: head {details['mutation (head)']}; "
+                         f"merge-base {details['mutation (merge-base)']}")
         else:
             lines.append(f"  adapter       {lang['language']}: {details.get('adapter', 'unavailable')}")
     if s["unanalyzed"]:
@@ -65,10 +72,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = load_config(args.config)
         analysis = run_analysis(args.repo or Path.cwd(), args.base, args.head, config,
-                                args.coverage, args.base_coverage)
+                                args.coverage, args.base_coverage, args.mutation, args.base_mutation)
         report = build_report(analysis)
         html = render_html(report)
-    except (GitError, ConfigError, CoverageError) as exc:
+    except (GitError, ConfigError, CoverageError, MutationError) as exc:
         print(f"review-map: error: {exc}", file=sys.stderr)
         return 2
     try:

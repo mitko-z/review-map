@@ -61,7 +61,8 @@ def test_cli_writes_a_report_with_the_branch_delta(git_repo, tmp_path, capsys):
     metrics = {m["name"]: m for m in data["availability"][0]["metrics"]}
     assert metrics["complexity"]["available"] and not metrics["coverage (head)"]["available"]
     assert metrics["coverage (head)"]["detail"] == "no coverage data"
-    assert metrics["mutation"]["detail"] == "no mutation data"
+    assert metrics["mutation (head)"]["detail"] == "no mutation data"
+    assert save["after"]["mutation"] == {"score": None, "detected": None, "valid": None, "note": "no mutation data"}
     assert git_repo.git("status", "--porcelain") == ""
 
 

@@ -11,8 +11,9 @@ from review_map.adapters.base import COMPLEXITY, DEPENDENCIES, STRUCTURE
 from review_map.cobertura import CoverageData
 from review_map.diff import ADDED, MODIFIED, REMOVED, RENAMED, UNCHANGED, FileDelta, FunctionDelta
 from review_map.layering import INTRODUCED, PRE_EXISTING, RESOLVED, WORSENED, Violation
-from review_map.metrics import NO_COVERAGE, Metrics, file_coverage
+from review_map.metrics import Metrics, file_coverage
 from review_map.model import FileModel
+from review_map.mutation import NO_MUTATION, MutationData, MutationScore
 from review_map.pipeline import Analysis
 
 PROBLEM = "problem"  # in code changed by the branch
@@ -34,6 +35,9 @@ LIMITATIONS = [
     "package shows as a removed and an added module.",
     "Coverage is only read from the given Cobertura reports, never measured. Reports must be produced for the "
     "analyzed commit; files whose report does not fit (lines past the end or on blank lines) are marked stale.",
+    "Mutation results are only read from the given mutation-testing-elements JSON reports, never run; a file whose "
+    "recorded source differs from the analyzed commit is marked stale. Mutants on a function's signature or "
+    "decorator lines count for the file only.",
     "Complexity is lizard's cyclomatic complexity (CCN), which also counts boolean operators as decisions.",
     "Symbolic links and git submodules are skipped. Config glob patterns use fnmatch, where '*' also matches '/'.",
 ]
@@ -43,15 +47,23 @@ def _round(value: float | None) -> float | None:
     return None if value is None else round(value, 4)
 
 
-def _function_side(fn, metrics: Metrics | None) -> dict[str, Any]:
+def _mutation(score: MutationScore | None) -> dict[str, Any]:
+    if score is None:
+        return {"score": None, "detected": None, "valid": None, "note": NO_MUTATION}
+    return {"score": _round(score.score), "detected": score.detected, "valid": score.valid, "note": score.note}
+
+
+def _function_side(fn, metrics: Metrics | None, mutation: MutationScore | None) -> dict[str, Any]:
     side: dict[str, Any] = {"start": fn.start_line, "end": fn.end_line, "complexity": fn.complexity}
     if metrics is not None:
         side.update(coverage=_round(metrics.coverage), crap=_round(metrics.crap), covered=metrics.lines_covered,
                     valid=metrics.lines_valid, note=metrics.note)
+    side["mutation"] = _mutation(mutation)
     return side
 
 
-def _file_side(model: FileModel, metrics: dict[str, Metrics], coverage: CoverageData | None) -> dict[str, Any]:
+def _file_side(model: FileModel, metrics: dict[str, Metrics], coverage: CoverageData | None,
+               mutation: MutationScore | None) -> dict[str, Any]:
     lines, note = file_coverage(model.path, coverage)
     complexities = [f.complexity for f in model.functions if f.complexity is not None]
     craps = [m.crap for m in metrics.values() if m.crap is not None]
@@ -62,6 +74,7 @@ def _file_side(model: FileModel, metrics: dict[str, Metrics], coverage: Coverage
         "maxCrap": _round(max(craps, default=None)),
         "coverage": _round(len(lines.covered) / len(lines.valid)) if lines and lines.valid else None,
         "note": note if lines is None else None,
+        "mutation": _mutation(mutation),
         "error": model.error,
         "imports": [[i.line, i.text, i.target] for i in model.imports],
     }
@@ -116,21 +129,28 @@ class _Builder:
         node_id = f"f:{delta.path}"
         before_metrics = self.a.base_metrics.get(delta.old_path or delta.path, {}) if delta.before else {}
         after_metrics = self.a.head_metrics.get(delta.path, {}) if delta.after else {}
+        no_scores: tuple[MutationScore | None, dict[str, MutationScore]] = (None, {})
+        before_mutation = self.a.base_mutation_scores.get(delta.old_path or delta.path, no_scores)
+        after_mutation = self.a.head_mutation_scores.get(delta.path, no_scores)
         node = self.add(node_id, parent, "file", delta.path.rsplit("/", 1)[-1], path=delta.path,
                         status=delta.status, language=current.language)
         if delta.old_path:
             node["oldPath"] = delta.old_path
-        node["before"] = _file_side(delta.before, before_metrics, self.a.base_coverage) if delta.before else None
-        node["after"] = _file_side(delta.after, after_metrics, self.a.coverage) if delta.after else None
+        node["before"] = (_file_side(delta.before, before_metrics, self.a.base_coverage, before_mutation[0])
+                          if delta.before else None)
+        node["after"] = (_file_side(delta.after, after_metrics, self.a.coverage, after_mutation[0])
+                         if delta.after else None)
         for fn in delta.functions:
-            self.function(node_id, delta, fn, before_metrics.get(fn.qualname), after_metrics.get(fn.qualname))
+            self.function(node_id, delta, fn, before_metrics.get(fn.qualname), after_metrics.get(fn.qualname),
+                          before_mutation[1].get(fn.qualname), after_mutation[1].get(fn.qualname))
 
-    def function(self, file_id: str, delta: FileDelta, fn: FunctionDelta,
-                 before: Metrics | None, after: Metrics | None) -> None:
+    def function(self, file_id: str, delta: FileDelta, fn: FunctionDelta, before: Metrics | None,
+                 after: Metrics | None, before_mutation: MutationScore | None,
+                 after_mutation: MutationScore | None) -> None:
         node = self.add(f"fn:{delta.path}::{fn.qualname}", file_id, "function", fn.qualname, path=delta.path,
                         status=fn.status)
-        node["before"] = _function_side(fn.before, before) if fn.before else None
-        node["after"] = _function_side(fn.after, after) if fn.after else None
+        node["before"] = _function_side(fn.before, before, before_mutation) if fn.before else None
+        node["after"] = _function_side(fn.after, after, after_mutation) if fn.after else None
         node["worse"] = is_worse(before, after) if fn.status == MODIFIED else False
         if after is not None and after.crap is not None and after.crap > self.threshold:
             severity = PROBLEM if fn.status in (ADDED, MODIFIED) else PRE_EXISTING_PROBLEM
@@ -186,17 +206,18 @@ def _edge_states(violations: list[Violation]) -> dict[tuple[str, str], tuple[str
     return states
 
 
-def _coverage_availability(language: str, files: dict[str, FileModel], coverage: CoverageData | None) -> dict:
-    if coverage is None:
-        return {"available": False, "detail": NO_COVERAGE}
+def _report_availability(kind: str, language: str, files: dict[str, FileModel],
+                         data: CoverageData | MutationData | None) -> dict:
+    if data is None:
+        return {"available": False, "detail": f"no {kind} data"}
     paths = [p for p, f in files.items() if f.language == language]
-    matched = sum(1 for p in paths if p in coverage.files)
-    stale = sum(1 for p in paths if p in coverage.stale)
+    matched = sum(1 for p in paths if p in data.files)
+    stale = sum(1 for p in paths if p in data.stale)
     detail = f"{matched} of {len(paths)} files in the report"
     if stale:
         detail += f", {stale} stale (report does not match the revision)"
     if not matched:
-        return {"available": False, "detail": f"no coverage data for {language} files in the given report(s)"
+        return {"available": False, "detail": f"no {kind} data for {language} files in the given report(s)"
                 + (f"; {stale} stale" if stale else "")}
     return {"available": True, "detail": detail}
 
@@ -210,10 +231,13 @@ def _availability(a: Analysis) -> list[dict[str, Any]]:
                    for key, name in ((STRUCTURE, "structure"), (DEPENDENCIES, "dependencies"),
                                      (COMPLEXITY, "complexity"))]
         metrics.append({"name": "coverage (head)",
-                        **_coverage_availability(adapter.name, a.head.files, a.coverage)})
+                        **_report_availability("coverage", adapter.name, a.head.files, a.coverage)})
         metrics.append({"name": "coverage (merge-base)",
-                        **_coverage_availability(adapter.name, a.base.files, a.base_coverage)})
-        metrics.append({"name": "mutation", "available": False, "detail": "no mutation data"})
+                        **_report_availability("coverage", adapter.name, a.base.files, a.base_coverage)})
+        metrics.append({"name": "mutation (head)",
+                        **_report_availability("mutation", adapter.name, a.head.files, a.mutation)})
+        metrics.append({"name": "mutation (merge-base)",
+                        **_report_availability("mutation", adapter.name, a.base.files, a.base_mutation)})
         files = {"base": sum(1 for f in a.base.files.values() if f.language == adapter.name),
                  "head": sum(1 for f in a.head.files.values() if f.language == adapter.name)}
         rows.append({"language": adapter.name, "files": files, "metrics": metrics})
@@ -286,6 +310,9 @@ def build_report(a: Analysis) -> dict[str, Any]:
             "coverage": {"head": a.coverage.reports if a.coverage else [],
                          "base": a.base_coverage.reports if a.base_coverage else [],
                          "unmatched": a.coverage.unmatched[:200] if a.coverage else []},
+            "mutation": {"head": a.mutation.reports if a.mutation else [],
+                         "base": a.base_mutation.reports if a.base_mutation else [],
+                         "unmatched": a.mutation.unmatched[:200] if a.mutation else []},
         },
         "summary": summarize(a),
         "nodes": list(builder.nodes.values()),
