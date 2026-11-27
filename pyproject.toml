@@ -24,6 +24,9 @@ dev = [
 [project.scripts]
 review-map = "review_map.cli:main"
 
+[project.entry-points."review_map.adapters"]
+python = "review_map.adapters.python:PythonAdapter"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
