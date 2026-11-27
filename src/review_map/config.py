@@ -50,7 +50,9 @@ def parse_config(data: Any) -> Config:
     _require(isinstance(threshold, (int, float)) and not isinstance(threshold, bool) and threshold > 0,
              "crapThreshold must be a positive number")
 
-    layers = tuple(_layer(item, index) for index, item in enumerate(data.get("layers", [])))
+    raw_layers = data.get("layers", [])
+    _require(isinstance(raw_layers, list), "layers must be a list of {name, paths} objects")
+    layers = tuple(_layer(item, index) for index, item in enumerate(raw_layers))
     names = [layer.name for layer in layers]
     _require(len(set(names)) == len(names), "layer names must be unique")
 

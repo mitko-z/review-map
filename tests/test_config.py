@@ -26,6 +26,7 @@ def test_full_config_is_parsed(tmp_path):
     ({"crapThreshold": 0}, "crapThreshold must be a positive number"),
     ({"layerRule": "up"}, "layerRule must be one of down, adjacent"),
     ({"exclude": "docs/*"}, "exclude must be a list"),
+    ({"layers": {"name": "a"}}, "layers must be a list"),
     ({"layers": [{"name": "a"}]}, "layers[0].paths must be a list"),
     ({"layers": [{"name": "a", "paths": []}]}, "layers[0].paths must not be empty"),
     ({"layers": [{"name": "a", "paths": ["x"], "path": 1}]}, "unknown key(s) in layers[0]: path"),
