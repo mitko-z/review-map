@@ -10,7 +10,7 @@
   const KIND_ICON = { language: "L", module: "M", file: "F", function: "\u0192" };
   const KIND_NAME = { language: "Language", module: "Module", file: "File", function: "Function" };
   const KIND_ORDER = { language: 0, module: 1, file: 2, function: 3 };
-  const EDGE_RANK = { unchanged: 1, removed: 2, added: 3, pre: 4, involved: 5, introduced: 6 };
+  const EDGE_RANK = { unchanged: 1, removed: 2, changed: 3, added: 4, pre: 5, involved: 6, introduced: 7 };
   const STATE_ORDER = { introduced: 0, worsened: 1, "pre-existing": 2, resolved: 3 };
   const LIST_LIMIT = 300;
 
@@ -93,7 +93,8 @@
   })();
 
   // ---------- view state ----------
-  const state = { expanded: new Set(), openGroups: new Set(), selected: null, showAll: false, showPre: false, query: "" };
+  const state = { expanded: new Set(), openGroups: new Set(), selected: null, edge: null, showAll: false, showPre: false,
+    mapUnchanged: true, query: "" };
   let pinned = new Set(); // endpoints of highlighted dependencies and their ancestors stay visible
   let selectedPath = new Set();
 
@@ -347,6 +348,569 @@
     arcs.replaceChildren(frag);
   }
 
+  // ---------- architecture map ----------
+  const ROOT = "#root";
+  const G = { margin: 16, pad: 12, header: 28, gapX: 22, gapY: 52, lineGap: 18, leafH: 46, fnRow: 18, minW: 120 };
+  const FONT = '-apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+  const AGG_LABEL = { introduced: "introduced violation", involved: "part of a violation", pre: "pre-existing violation",
+    added: "new", changed: "imports changed", removed: "removed", unchanged: "unchanged" };
+  const graph = document.getElementById("graph");
+  const graphPanel = document.getElementById("graph-panel");
+  const zoomLabel = document.getElementById("zoom-level");
+  const measureCtx = document.createElement("canvas").getContext("2d");
+  const widthCache = new Map();
+  const mapOpen = new Set();
+  const view = { zoom: 1, w: 0, h: 0, rowMax: 1000, boxes: new Map(), edges: new Map() };
+  let mapSearch = { matches: null, within: new Set() };
+  let currentView = "map";
+
+  function textWidth(value, size, weight) {
+    const key = size + "/" + weight + "/" + value;
+    let w = widthCache.get(key);
+    if (w === undefined) {
+      measureCtx.font = weight + " " + size + "px " + FONT;
+      w = Math.ceil(measureCtx.measureText(value).width);
+      widthCache.set(key, w);
+    }
+    return w;
+  }
+
+  const chains = new Map();
+  function chain(id) {
+    let c = chains.get(id);
+    if (!c) { c = [ROOT].concat(ancestorsOrSelf(id).reverse()); chains.set(id, c); }
+    return c;
+  }
+
+  // Each file import, lifted to the two children of the deepest box containing both files.
+  const siblingEdges = new Map();
+  (function liftEdges() {
+    const lifted = new Map();
+    for (const e of data.edges) {
+      const a = chain(e.s), b = chain(e.t);
+      let k = 0;
+      while (k + 1 < a.length && k + 1 < b.length && a[k + 1] === b[k + 1]) k += 1;
+      if (k + 1 >= a.length || k + 1 >= b.length) continue;
+      const key = a[k + 1] + ">" + b[k + 1];
+      let s = lifted.get(key);
+      if (!s) { s = { key, a: a[k + 1], b: b[k + 1], head: 0, base: 0 }; lifted.set(key, s); push(siblingEdges, a[k], s); }
+      if (e.status !== "removed") s.head += 1;
+      if (e.status !== "added") s.base += 1;
+    }
+  })();
+
+  const stats = new Map(); // id -> file counts by status and problems in the subtree
+  (function count() {
+    const visit = (id) => {
+      const n = nodes.get(id);
+      const s = { files: { added: 0, modified: 0, renamed: 0, removed: 0, unchanged: 0 }, total: 0, problems: [], pre: [] };
+      if (n.kind === "file") { s.files[n.status] += 1; s.total = 1; }
+      for (const p of n.problems) (isProblem(p) ? s.problems : s.pre).push(p);
+      for (const kid of children.get(id)) {
+        const c = visit(kid);
+        for (const key of Object.keys(s.files)) s.files[key] += c.files[key];
+        s.total += c.total;
+        s.problems.push(...c.problems);
+        s.pre.push(...c.pre);
+      }
+      stats.set(id, s);
+      return s;
+    };
+    roots.forEach(visit);
+  })();
+
+  const expandable = (id) => children.get(id).length > 0;
+
+  function summaryText(id) {
+    const n = nodes.get(id);
+    if (n.kind === "file") return functionCounts(id) || plural(children.get(id).length, "function", "functions");
+    const f = stats.get(id).files, parts = [];
+    if (f.added) parts.push("+" + f.added);
+    if (f.modified + f.renamed) parts.push("~" + (f.modified + f.renamed));
+    if (f.removed) parts.push("\u2212" + f.removed);
+    return plural(stats.get(id).total, "file", "files") + (parts.length ? " \u00B7 " + parts.join(" ") : "");
+  }
+
+  function pillFor(id) {
+    const s = stats.get(id);
+    const pre = !s.problems.length;
+    const list = pre ? (state.showPre ? s.pre : []) : s.problems;
+    if (!list.length) return null;
+    const violations = new Set(list.filter((p) => has(p.violation)).map((p) => p.violation)).size;
+    const crap = list.filter((p) => p.kind === "crap").length;
+    const parts = [];
+    if (violations) parts.push(plural(violations, "violation", "violations"));
+    if (crap) parts.push(crap + " CRAP > " + THRESHOLD);
+    const text = (pre ? "pre-existing: " : "\u26A0 ") + parts.join(", ");
+    return { text, pre, w: textWidth(text, 10, 600) + 12 };
+  }
+
+  function fnMeta(n) {
+    const a = n.after, b = n.before, side = a || b, parts = [];
+    if (has(side.complexity)) {
+      const changed = a && b && has(a.complexity) && has(b.complexity) && a.complexity !== b.complexity;
+      parts.push(changed ? "cc " + b.complexity + "\u2192" + a.complexity : "cc " + side.complexity);
+    }
+    if (a && has(a.crap)) parts.push("CRAP " + fixed(a.crap));
+    if (n.worse) parts.push("\u25B2 worse");
+    return parts.join("  ");
+  }
+
+  function headerInfo(id) {
+    const n = nodes.get(id);
+    const sub = summaryText(id), pill = pillFor(id), labelW = textWidth(n.label, 12, 600);
+    return { sub, pill, labelW, w: 42 + labelW + textWidth(sub, 11, 400) + (pill ? 14 + pill.w : 0) + 12 };
+  }
+
+  function layoutNode(id) {
+    if (!mapOpen.has(id) || !expandable(id)) return layoutLeaf(id);
+    return nodes.get(id).kind === "file" ? layoutFile(id) : layoutContainer(id);
+  }
+
+  function layoutLeaf(id) {
+    const sub = summaryText(id), pill = pillFor(id);
+    const w = Math.max(G.minW, 44 + textWidth(nodes.get(id).label, 12, 600), 20 + textWidth(sub, 11, 400) + (pill ? 10 + pill.w : 0));
+    return { id, type: "leaf", w, h: G.leafH, sub, pill };
+  }
+
+  function layoutFile(id) {
+    const head = headerInfo(id);
+    const rows = children.get(id).map((fid) => {
+      const fn = nodes.get(fid), meta = fnMeta(fn);
+      return { id: fid, type: "fn", meta, need: 24 + textWidth("\u0192 " + fn.label, 11, 400) + (meta ? 14 + textWidth(meta, 10, 400) : 0) };
+    });
+    const w = Math.max(G.minW, head.w, ...rows.map((r) => r.need + 8));
+    return { id, type: "file", w, h: G.header + rows.length * G.fnRow + 6, rows, head };
+  }
+
+  function layoutContainer(id) {
+    const head = headerInfo(id);
+    const kids = children.get(id).map(layoutNode);
+    const area = arrange(id, kids);
+    const w = Math.max(G.minW, head.w, area.w + 2 * G.pad);
+    const dx = Math.round((w - area.w) / 2);
+    for (const kid of kids) { kid.x += dx; kid.y += G.header + 8; }
+    return { id, type: "container", w, h: G.header + 8 + area.h + G.pad, kids, head };
+  }
+
+  // Layers the children of one box so that importers sit above what they import.
+  function arrange(container, items) {
+    if (!items.length) return { w: 0, h: 0 };
+    const index = new Map(items.map((it, i) => [it.id, i]));
+    const succ = items.map(() => []), pred = items.map(() => []), linked = items.map(() => false);
+    const reaches = (from, to) => {
+      const seen = new Set([from]), stack = [from];
+      while (stack.length) {
+        const v = stack.pop();
+        if (v === to) return true;
+        for (const w of succ[v]) if (!seen.has(w)) { seen.add(w); stack.push(w); }
+      }
+      return false;
+    };
+    // Dependencies that exist at the merge-base fix the order first, so a new back-dependency points upwards.
+    const candidates = (siblingEdges.get(container) || []).filter((e) => e.head > 0 && index.has(e.a) && index.has(e.b))
+      .sort((x, y) => ((y.base > 0) - (x.base > 0)) || (y.head - x.head) || (x.key < y.key ? -1 : 1));
+    for (const e of candidates) {
+      const a = index.get(e.a), b = index.get(e.b);
+      linked[a] = true; linked[b] = true;
+      if (!reaches(b, a)) { succ[a].push(b); pred[b].push(a); }
+    }
+    const rank = items.map(() => 0), indegree = pred.map((p) => p.length);
+    const queue = items.map((_, i) => i).filter((i) => indegree[i] === 0);
+    for (let q = 0; q < queue.length; q += 1) {
+      const v = queue[q];
+      for (const w of succ[v]) {
+        rank[w] = Math.max(rank[w], rank[v] + 1);
+        indegree[w] -= 1;
+        if (indegree[w] === 0) queue.push(w);
+      }
+    }
+    const deepest = Math.max(-1, ...items.map((_, i) => (linked[i] ? rank[i] : -1)));
+    items.forEach((_, i) => { if (!linked[i]) rank[i] = deepest + 1; });
+
+    const layers = [];
+    items.forEach((_, i) => { (layers[rank[i]] = layers[rank[i]] || []).push(i); });
+    const pos = [];
+    const number = (layer) => layer.forEach((v, i) => { pos[v] = (i + 0.5) / layer.length; });
+    const reorder = (layer, nbrs) => {
+      const key = new Map(layer.map((v) => [v, nbrs[v].length ? nbrs[v].reduce((sum, u) => sum + pos[u], 0) / nbrs[v].length : pos[v]]));
+      layer.sort((x, y) => (key.get(x) - key.get(y)) || (x - y));
+      number(layer);
+    };
+    layers.forEach(number);
+    for (let pass = 0; pass < 4; pass += 1) {
+      for (let r = 1; r < layers.length; r += 1) reorder(layers[r], pred);
+      for (let r = layers.length - 2; r >= 0; r -= 1) reorder(layers[r], succ);
+    }
+
+    const lines = [];
+    layers.forEach((layer, r) => {
+      let line = { r, items: [], w: 0 };
+      for (const v of layer) {
+        const it = items[v];
+        if (line.items.length && line.w + G.gapX + it.w > view.rowMax) { lines.push(line); line = { r, items: [], w: 0 }; }
+        line.w += (line.items.length ? G.gapX : 0) + it.w;
+        line.items.push(it);
+      }
+      lines.push(line);
+    });
+    const width = Math.max(...lines.map((l) => l.w));
+    let y = 0;
+    lines.forEach((line, i) => {
+      if (i) y += line.r !== lines[i - 1].r ? G.gapY : G.lineGap;
+      let x = Math.round((width - line.w) / 2);
+      for (const it of line.items) { it.x = x; it.y = y; x += it.w + G.gapX; }
+      y += Math.max(...line.items.map((it) => it.h));
+    });
+    return { w: width, h: y };
+  }
+
+  // The box a file is drawn in: itself, or its outermost collapsed ancestor.
+  function unitOf(fileId) {
+    for (const id of chain(fileId).slice(1)) if (nodes.get(id).kind === "file" || !mapOpen.has(id)) return id;
+    return fileId;
+  }
+
+  function aggregateClass(members) {
+    let best = null;
+    for (const e of members) {
+      const v = e.violation === "introduced" || e.violation === "involved" ? e.violation
+        : state.showPre && e.violation === "pre-existing" ? "pre" : null;
+      if (v && (!best || EDGE_RANK[v] > EDGE_RANK[best])) best = v;
+    }
+    if (best) return best;
+    const atHead = members.some((e) => e.status !== "removed"), atBase = members.some((e) => e.status !== "added");
+    if (atHead && atBase) return members.every((e) => e.status === "unchanged") ? "unchanged" : "changed";
+    return atHead ? "added" : "removed";
+  }
+
+  function aggregateEdges() {
+    const out = new Map();
+    for (const e of data.edges) {
+      const a = unitOf(e.s), b = unitOf(e.t);
+      if (a === b) continue;
+      const key = a + ">" + b;
+      if (!out.has(key)) out.set(key, { key, a, b, members: [] });
+      out.get(key).members.push(e);
+    }
+    for (const g of out.values()) g.cls = aggregateClass(g.members);
+    return out;
+  }
+
+  function edgePath(A, B) {
+    const ax = A.ax + A.w / 2, bx = B.ax + B.w / 2;
+    const anchor = (box, from, to) => Math.max(box.ax + 10, Math.min(box.ax + box.w - 10, from + (to - from) * 0.25));
+    const x1 = anchor(A, ax, bx), x2 = anchor(B, bx, ax);
+    if (B.ay >= A.ay + A.h + 6) {
+      const y1 = A.ay + A.h, y2 = B.ay, c = Math.max(24, (y2 - y1) / 2);
+      return "M" + x1 + "," + y1 + " C" + x1 + "," + (y1 + c) + " " + x2 + "," + (y2 - c) + " " + x2 + "," + y2;
+    }
+    if (A.ay >= B.ay + B.h + 6) {
+      const y1 = A.ay, y2 = B.ay + B.h, c = Math.max(24, (y1 - y2) / 2);
+      return "M" + x1 + "," + y1 + " C" + x1 + "," + (y1 - c) + " " + x2 + "," + (y2 + c) + " " + x2 + "," + y2;
+    }
+    const top = Math.min(A.ay, B.ay) - Math.min(G.gapY - 12, 18 + Math.abs(x2 - x1) * 0.12);
+    return "M" + x1 + "," + A.ay + " C" + x1 + "," + top + " " + x2 + "," + top + " " + x2 + "," + B.ay;
+  }
+
+  function isFocused(g, focus) {
+    if (focus.edge) return g.key === focus.edge;
+    const a = isWithin(g.a, focus.node), b = isWithin(g.b, focus.node);
+    return a !== b || (!a && !b && (isWithin(focus.node, g.a) || isWithin(focus.node, g.b)));
+  }
+
+  function textAt(x, y, value, cls, anchor) {
+    const t = svg("text", anchor ? { x, y, class: cls, "text-anchor": anchor } : { x, y, class: cls });
+    t.textContent = value;
+    return t;
+  }
+
+  function titleOf(value) {
+    const t = svg("title");
+    t.textContent = value;
+    return t;
+  }
+
+  function nodeTooltip(id) {
+    const n = nodes.get(id), s = stats.get(id);
+    const lines = [(n.path || n.label) + " \u2014 " + n.status, summaryText(id)];
+    const problems = [...new Set(s.problems.concat(state.showPre ? s.pre : []).map((p) => p.text))];
+    for (const text of problems.slice(0, 8)) lines.push("\u26A0 " + text);
+    if (problems.length > 8) lines.push("\u2026 " + (problems.length - 8) + " more");
+    if (roots.includes(id)) return lines.join("\n");
+    lines.push(!expandable(id) ? "Click for details" : mapOpen.has(id) ? "Click the header to close" : "Click to open");
+    return lines.join("\n");
+  }
+
+  function boxClass(id, base, linked) {
+    const s = stats.get(id), cls = [base, "st-" + nodes.get(id).status];
+    if (s.problems.length) cls.push("problem");
+    else if (state.showPre && s.pre.length) cls.push("pre-problem");
+    if (linked.has(id)) cls.push("linked");
+    if (mapSearch.matches) {
+      if (mapSearch.matches.has(id)) cls.push("match");
+      else if (base === "box leaf" && mapSearch.within.has(id)) cls.push("has-match");
+    }
+    if (state.selected === id) cls.push("selected");
+    return cls.join(" ");
+  }
+
+  function drawPill(p, x, y) {
+    const g = svg("g", { class: "pill" + (p.pre ? " pre" : "") });
+    g.append(svg("rect", { x, y, width: p.w, height: 15, rx: 7.5 }), textAt(x + 6, y + 11, p.text, "pill-text"));
+    return g;
+  }
+
+  function drawLeaf(box, linked) {
+    const n = nodes.get(box.id), x = box.ax, y = box.ay;
+    const g = svg("g", { class: boxClass(box.id, "box leaf", linked), "data-id": box.id, "data-act": "toggle", tabindex: 0,
+      role: "button", "aria-label": KIND_NAME[n.kind] + " " + (n.path || n.label) + ", " + n.status });
+    g.append(svg("rect", { class: "frame", x, y, width: box.w, height: box.h, rx: n.kind === "file" ? 3 : 8 }));
+    if (expandable(box.id)) g.append(textAt(x + 8, y + 18, "\u25B8", "twisty"));
+    g.append(textAt(x + 20, y + 18, KIND_ICON[n.kind], "kind"), textAt(x + 32, y + 18, n.label, "label"),
+      textAt(x + 10, y + 36, box.sub, "sub"));
+    if (box.pill) g.append(drawPill(box.pill, x + box.w - 8 - box.pill.w, y + 25));
+    g.append(titleOf(nodeTooltip(box.id)));
+    return g;
+  }
+
+  function drawFrame(box, base, linked) {
+    const n = nodes.get(box.id), x = box.ax, y = box.ay, root = roots.includes(box.id);
+    const g = svg("g", { class: boxClass(box.id, base, linked), "data-id": box.id, "data-act": "select" });
+    g.append(svg("rect", { class: "frame", x, y, width: box.w, height: box.h, rx: 8 }));
+    const head = svg("g", { class: "header", "data-id": box.id, "data-act": root ? "select" : "toggle", tabindex: 0, role: "button",
+      "aria-label": KIND_NAME[n.kind] + " " + (n.path || n.label) + ", " + n.status + (root ? "" : ", open") });
+    head.append(svg("rect", { class: "header-bg", x: x + 1, y: y + 1, width: box.w - 2, height: G.header - 2, rx: 7 }));
+    if (!root) head.append(textAt(x + 8, y + 18, "\u25BE", "twisty"));
+    head.append(textAt(x + 20, y + 18, KIND_ICON[n.kind], "kind"), textAt(x + 32, y + 18, n.label, "label"),
+      textAt(x + 42 + box.head.labelW, y + 18, box.head.sub, "sub"));
+    if (box.head.pill) head.append(drawPill(box.head.pill, x + box.w - 10 - box.head.pill.w, y + 6));
+    head.append(titleOf(nodeTooltip(box.id)));
+    g.append(head);
+    return g;
+  }
+
+  function drawFile(box, linked) {
+    const g = drawFrame(box, "box file-open", linked);
+    for (const r of box.rows) {
+      const fn = nodes.get(r.id), own = ownProblems(fn), cls = ["fn", "st-" + fn.status];
+      if (own.some(isProblem)) cls.push("problem"); else if (own.length) cls.push("pre-problem");
+      if (mapSearch.matches && mapSearch.matches.has(r.id)) cls.push("match");
+      if (state.selected === r.id) cls.push("selected");
+      const row = svg("g", { class: cls.join(" "), "data-id": r.id, "data-act": "select", tabindex: 0, role: "button",
+        "aria-label": "Function " + fn.label + ", " + fn.status });
+      row.append(svg("rect", { class: "fn-bg", x: r.ax, y: r.ay, width: r.w, height: G.fnRow - 2, rx: 3 }),
+        textAt(r.ax + 6, r.ay + 12, "\u0192 " + fn.label, "fn-label"));
+      if (r.meta) row.append(textAt(r.ax + r.w - 6, r.ay + 12, r.meta, "meta", "end"));
+      row.append(titleOf(fn.label + " \u2014 " + fn.status + "\n" + fn.path + ":" + startLine(fn)
+        + own.map((p) => "\n\u26A0 " + p.text).join("")));
+      g.append(row);
+    }
+    return g;
+  }
+
+  function edgeTitle(g) {
+    const name = (id) => nodes.get(id).path || nodes.get(id).label;
+    const added = g.members.filter((e) => e.status === "added").length;
+    const removed = g.members.filter((e) => e.status === "removed").length;
+    return name(g.a) + " \u2192 " + name(g.b) + "\n" + AGG_LABEL[g.cls] + ": " + plural(g.members.length, "file import", "file imports")
+      + (added ? ", " + added + " new" : "") + (removed ? ", " + removed + " removed" : "") + "\nClick for the imports";
+  }
+
+  function renderGraph() {
+    view.rowMax = Math.max(640, (graphPanel.clientWidth || 1040) - 2 * G.margin - 24);
+    const top = roots.map(layoutNode);
+    const area = arrange(ROOT, top);
+    const containers = [], leaves = [];
+    view.boxes = new Map();
+    const place = (box, x, y) => {
+      box.ax = x; box.ay = y;
+      view.boxes.set(box.id, box);
+      if (box.type === "container") {
+        containers.push(box);
+        for (const kid of box.kids) place(kid, x + kid.x, y + kid.y);
+        return;
+      }
+      leaves.push(box);
+      if (box.type === "file") {
+        box.rows.forEach((r, i) => { r.ax = x + 4; r.ay = y + G.header + i * G.fnRow; r.w = box.w - 8; r.h = G.fnRow; view.boxes.set(r.id, r); });
+      }
+    };
+    for (const box of top) place(box, G.margin + box.x, G.margin + box.y);
+    view.w = Math.ceil(area.w + 2 * G.margin);
+    view.h = Math.ceil(area.h + 2 * G.margin);
+    view.edges = aggregateEdges();
+    if (state.edge && !view.edges.has(state.edge)) state.edge = null;
+
+    const sel = state.selected && nodes.get(state.selected);
+    const focus = state.edge ? { edge: state.edge } : sel ? { node: sel.kind === "function" ? sel.parent : sel.id } : null;
+    const shown = [...view.edges.values()].filter((g) => (state.mapUnchanged || g.cls !== "unchanged" || g.key === state.edge)
+      && view.boxes.has(g.a) && view.boxes.has(g.b));
+    const linked = new Set();
+    for (const g of shown) {
+      g.focus = focus ? isFocused(g, focus) : false;
+      if (!g.focus) continue;
+      for (const end of [g.a, g.b]) if (focus.edge || !isWithin(end, focus.node)) linked.add(end);
+    }
+    shown.sort((x, y) => (x.focus - y.focus) || (EDGE_RANK[x.cls] - EDGE_RANK[y.cls]));
+
+    const defs = svg("defs");
+    for (const cls of Object.keys(EDGE_RANK)) {
+      const marker = svg("marker", { id: "g-arrow-" + cls, viewBox: "0 0 8 8", refX: 7, refY: 4, markerWidth: 9, markerHeight: 9,
+        markerUnits: "userSpaceOnUse", orient: "auto" });
+      marker.append(svg("path", { d: "M0,0 L8,4 L0,8 z", class: "m-" + cls }));
+      defs.append(marker);
+    }
+    const layerC = svg("g", { class: "containers" }), layerE = svg("g", { class: "edges" }), layerL = svg("g", { class: "leaves" });
+    for (const box of containers) layerC.append(drawFrame(box, "box container", linked));
+    for (const g of shown) {
+      const d = edgePath(view.boxes.get(g.a), view.boxes.get(g.b));
+      layerE.append(svg("path", { d, class: "edge e-" + g.cls + (focus ? (g.focus ? " focus" : " faded") : ""),
+        "stroke-width": (1.25 + Math.min(3, Math.log2(g.members.length))).toFixed(2),
+        "marker-end": "url(#g-arrow-" + g.cls + ")" }));
+      const hit = svg("path", { d, class: "hit", "data-edge": g.key });
+      hit.append(titleOf(edgeTitle(g)));
+      layerE.append(hit);
+    }
+    for (const box of leaves) layerL.append(box.type === "file" ? drawFile(box, linked) : drawLeaf(box, linked));
+    graph.replaceChildren(defs, layerC, layerE, layerL);
+    applyZoom();
+  }
+
+  function applyZoom() {
+    graph.setAttribute("viewBox", "0 0 " + view.w + " " + view.h);
+    graph.setAttribute("width", Math.round(view.w * view.zoom));
+    graph.setAttribute("height", Math.round(view.h * view.zoom));
+    zoomLabel.textContent = Math.round(view.zoom * 100) + "%";
+  }
+
+  function setZoom(zoom, cx, cy) {
+    const old = view.zoom;
+    view.zoom = Math.max(0.2, Math.min(2.5, zoom));
+    const px = graphPanel.scrollLeft + cx, py = graphPanel.scrollTop + cy;
+    applyZoom();
+    graphPanel.scrollLeft = px * view.zoom / old - cx;
+    graphPanel.scrollTop = py * view.zoom / old - cy;
+  }
+
+  function ensureVisible(id) {
+    const b = view.boxes.get(id);
+    if (!b) return;
+    const z = view.zoom, p = graphPanel, m = 24;
+    const left = b.ax * z - m, top = b.ay * z - m;
+    const right = Math.min((b.ax + b.w) * z + m, left + p.clientWidth), bottom = Math.min((b.ay + b.h) * z + m, top + p.clientHeight);
+    if (left < p.scrollLeft) p.scrollLeft = left; else if (right > p.scrollLeft + p.clientWidth) p.scrollLeft = right - p.clientWidth;
+    if (top < p.scrollTop) p.scrollTop = top; else if (bottom > p.scrollTop + p.clientHeight) p.scrollTop = bottom - p.clientHeight;
+  }
+
+  function defaultMapOpen() {
+    mapOpen.clear();
+    for (const root of roots) {
+      mapOpen.add(root);
+      // a lone top-level package is opened, so the first picture shows more than one box
+      for (let cur = root; children.get(cur).length === 1 && nodes.get(children.get(cur)[0]).kind === "module";) {
+        cur = children.get(cur)[0];
+        mapOpen.add(cur);
+      }
+    }
+  }
+
+  function updateMapSearch() {
+    if (!state.query) { mapSearch = { matches: null, within: new Set() }; return; }
+    searchMatches(state.query);
+    const matches = matchSelf, within = new Set();
+    matchSelf = null;
+    for (const id of matches) for (const a of ancestorsOrSelf(id).slice(1)) within.add(a);
+    if (matches.size <= 25) for (const a of within) mapOpen.add(a);
+    mapSearch = { matches, within };
+  }
+
+  function activate(item, fromKeyboard) {
+    const id = item.getAttribute("data-id");
+    if (item.getAttribute("data-act") === "toggle" && !roots.includes(id) && expandable(id)) {
+      if (mapOpen.has(id)) mapOpen.delete(id); else mapOpen.add(id);
+    }
+    select(id);
+    ensureVisible(id);
+    if (fromKeyboard) {
+      const target = graph.querySelector('[data-id="' + CSS.escape(id) + '"][tabindex]');
+      if (target) target.focus({ preventScroll: true });
+    }
+  }
+
+  function selectEdge(key) {
+    state.selected = null;
+    selectedPath = new Set();
+    state.edge = key;
+    renderGraph();
+    renderDetails();
+  }
+
+  let drag = null;
+  let dragged = false;
+  graphPanel.addEventListener("pointerdown", (ev) => {
+    dragged = false;
+    if (ev.button !== 0 || !graph.contains(ev.target)) return;
+    drag = { x: ev.clientX, y: ev.clientY, left: graphPanel.scrollLeft, top: graphPanel.scrollTop };
+  });
+  window.addEventListener("pointermove", (ev) => {
+    if (!drag) return;
+    const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
+    if (!dragged && Math.abs(dx) + Math.abs(dy) < 5) return;
+    dragged = true;
+    graphPanel.classList.add("panning");
+    graphPanel.scrollLeft = drag.left - dx;
+    graphPanel.scrollTop = drag.top - dy;
+  });
+  window.addEventListener("pointerup", () => { drag = null; graphPanel.classList.remove("panning"); });
+  graph.addEventListener("click", (ev) => {
+    if (dragged) { dragged = false; return; }
+    const edge = ev.target.closest("[data-edge]");
+    if (edge) { selectEdge(edge.getAttribute("data-edge")); return; }
+    const item = ev.target.closest("[data-act]");
+    if (item) activate(item, false); else if (state.selected || state.edge) select(null);
+  });
+  graph.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    const item = ev.target.closest("[data-act]");
+    if (!item) return;
+    ev.preventDefault();
+    activate(item, true);
+  });
+  graphPanel.addEventListener("wheel", (ev) => {
+    if (!ev.ctrlKey) return;
+    ev.preventDefault();
+    const rect = graphPanel.getBoundingClientRect();
+    setZoom(view.zoom * (ev.deltaY < 0 ? 1.1 : 1 / 1.1), ev.clientX - rect.left, ev.clientY - rect.top);
+  }, { passive: false });
+  const center = () => [graphPanel.clientWidth / 2, graphPanel.clientHeight / 2];
+  document.getElementById("zoom-in").addEventListener("click", () => setZoom(view.zoom * 1.25, ...center()));
+  document.getElementById("zoom-out").addEventListener("click", () => setZoom(view.zoom / 1.25, ...center()));
+  document.getElementById("zoom-fit").addEventListener("click", () => {
+    setZoom(Math.min(1, (graphPanel.clientWidth - 4) / view.w, (graphPanel.clientHeight - 4) / view.h), 0, 0);
+    graphPanel.scrollLeft = 0; graphPanel.scrollTop = 0;
+  });
+  document.getElementById("show-unchanged-edges").addEventListener("change", (ev) => { state.mapUnchanged = ev.target.checked; renderGraph(); });
+  document.getElementById("map-open-changes").addEventListener("click", () => {
+    for (const n of data.nodes) {
+      if (n.kind !== "module") continue;
+      const s = stats.get(n.id);
+      if (s.total !== s.files.unchanged || s.problems.length || (state.showPre && s.pre.length)) mapOpen.add(n.id);
+    }
+    renderGraph();
+  });
+  document.getElementById("map-collapse").addEventListener("click", () => {
+    defaultMapOpen();
+    state.edge = null;
+    select(null);
+    graphPanel.scrollLeft = 0; graphPanel.scrollTop = 0;
+  });
+  let resizeTimer = 0;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => { if (currentView === "map") renderGraph(); }, 200);
+  });
+
   // ---------- details panel ----------
   const details = document.getElementById("details");
   const pathOfId = (id) => (nodes.has(id) ? nodes.get(id).path || nodes.get(id).label : id.replace(/^f:/, ""));
@@ -460,7 +1024,47 @@
       e.imports.map(([line, text]) => el("div", { class: "mono", text: "L" + line + ": " + text }))))));
   }
 
+  function moduleDependencies(id) {
+    const groups = { outgoing: new Map(), incoming: new Map() };
+    for (const e of data.edges) {
+      const fromInside = isWithin(e.s, id), toInside = isWithin(e.t, id);
+      if (fromInside === toInside) continue;
+      const other = fromInside ? e.t : e.s;
+      push(fromInside ? groups.outgoing : groups.incoming, nodes.has(other) ? nodes.get(other).parent || other : other, e);
+    }
+    const section = (title, map) => {
+      const items = [...map.entries()].map(([target, members]) => ({ target, members, cls: aggregateClass(members) }))
+        .sort((x, y) => (EDGE_RANK[y.cls] - EDGE_RANK[x.cls]) || (y.members.length - x.members.length) || (x.target < y.target ? -1 : 1));
+      const parts = [el("h4", { text: title + " (" + items.length + ")" })];
+      if (!items.length) return parts.concat(el("p", { class: "empty", text: "none" }));
+      return parts.concat(el("ul", {}, items.slice(0, LIST_LIMIT).map((it) => el("li", {},
+        el("span", { class: "state " + it.cls, text: AGG_LABEL[it.cls] }), " ", jump(it.target),
+        " \u2014 " + plural(it.members.length, "import", "imports")))));
+    };
+    return section("Depends on", groups.outgoing).concat(section("Used by", groups.incoming));
+  }
+
+  function renderEdgeDetails(g) {
+    const added = g.members.filter((e) => e.status === "added").length;
+    const removed = g.members.filter((e) => e.status === "removed").length;
+    const members = g.members.slice().sort((x, y) => (EDGE_RANK[edgeClass(y)] - EDGE_RANK[edgeClass(x)])
+      || (x.s + x.t < y.s + y.t ? -1 : 1));
+    details.replaceChildren(
+      el("h3", { text: "Dependency" }),
+      el("div", { class: "path" }, jump(g.a), " \u2192 ", jump(g.b)),
+      el("div", {}, el("span", { class: "state " + g.cls, text: AGG_LABEL[g.cls] }),
+        " " + plural(g.members.length, "file import", "file imports") + (added ? ", " + added + " new" : "")
+        + (removed ? ", " + removed + " removed" : "")),
+      el("h4", { text: "Imports" }),
+      el("ul", {}, members.slice(0, LIST_LIMIT).map((e) => el("li", {},
+        el("span", { class: "state " + e.status, text: e.status }), " ",
+        e.violation ? el("span", { class: "state " + e.violation, text: e.violation }) : null, e.violation ? " " : null,
+        jump(e.s), " \u2192 ", jump(e.t),
+        e.imports.map(([line, text]) => el("div", { class: "mono", text: "L" + line + ": " + text }))))));
+  }
+
   function renderDetails() {
+    if (currentView === "map" && state.edge && view.edges.has(state.edge)) { renderEdgeDetails(view.edges.get(state.edge)); return; }
     const n = state.selected && nodes.get(state.selected);
     if (!n) { renderHint(); return; }
     const parts = [
@@ -481,13 +1085,18 @@
     if (n.kind === "file") {
       parts.push(...dependencyList("Imports", outgoing.get(n.id), "t"));
       parts.push(...dependencyList("Imported by", incoming.get(n.id), "s"));
+    } else if (n.kind === "module") {
+      parts.push(...moduleDependencies(n.id));
     }
     details.replaceChildren(...parts);
   }
 
   function renderHint() {
     const problems = data.nodes.filter((n) => n.problems.some(isProblem));
-    const parts = [el("p", { class: "hint", text: "Select a node in the map to see its before/after metrics, file path and dependencies. Arrows point from the importing to the imported code." })];
+    const text = currentView === "map"
+      ? "Click a module to open it and see its sub-modules and files, click a file to list its functions, and click the header of an open box to close it. Arrows point from the importing to the imported code and add up all imports between the boxes shown; click an arrow to list them. Drag to pan, Ctrl + wheel to zoom."
+      : "Select a node in the tree to see its before/after metrics, file path and dependencies. Arrows point from the importing to the imported code.";
+    const parts = [el("p", { class: "hint", text })];
     parts.push(el("h4", { text: "Problems in changed code (" + problems.length + ")" }));
     if (!problems.length) parts.push(el("p", { class: "empty", text: "none" }));
     else parts.push(el("ul", {}, problems.slice(0, 20).map((n) => el("li", {},
@@ -497,10 +1106,15 @@
   }
 
   // ---------- selection and navigation ----------
+  function renderView() {
+    if (currentView === "map") renderGraph(); else renderTree();
+  }
+
   function select(id) {
     state.selected = id;
+    state.edge = null;
     selectedPath = new Set(id ? ancestorsOrSelf(id) : []);
-    renderTree();
+    renderView();
     renderDetails();
   }
 
@@ -510,14 +1124,41 @@
     renderTree();
   }
 
-  function reveal(id) {
-    if (!nodes.has(id)) return;
-    for (const a of ancestorsOrSelf(id).slice(1)) state.expanded.add(a);
-    if (state.query) { state.query = ""; searchInput.value = ""; }
-    select(id);
+  function scrollToSelection() {
+    const id = state.selected;
+    if (!id) return;
+    if (currentView === "map") {
+      graphPanel.scrollIntoView({ block: "nearest" });
+      ensureVisible(id);
+      return;
+    }
     const index = rowIndex.get(id);
     if (index !== undefined) rowElements[index].scrollIntoView({ block: "center" });
   }
+
+  function reveal(id) {
+    if (!nodes.has(id)) return;
+    if (state.query) { state.query = ""; searchInput.value = ""; updateMapSearch(); }
+    const open = currentView === "map" ? mapOpen : state.expanded;
+    for (const a of ancestorsOrSelf(id).slice(1)) open.add(a);
+    select(id);
+    scrollToSelection();
+  }
+
+  function setView(name) {
+    currentView = name;
+    document.body.dataset.view = name;
+    document.getElementById("tab-map").setAttribute("aria-selected", String(name === "map"));
+    document.getElementById("tab-tree").setAttribute("aria-selected", String(name === "tree"));
+    if (state.selected) for (const a of ancestorsOrSelf(state.selected).slice(1)) (name === "map" ? mapOpen : state.expanded).add(a);
+    if (name === "map") updateMapSearch();
+    state.edge = null;
+    renderView();
+    renderDetails();
+    scrollToSelection();
+  }
+  document.getElementById("tab-map").addEventListener("click", () => setView("map"));
+  document.getElementById("tab-tree").addEventListener("click", () => setView("tree"));
 
   tree.addEventListener("click", (ev) => {
     const rowEl = ev.target.closest(".row");
@@ -560,7 +1201,11 @@
   let searchTimer = 0;
   searchInput.addEventListener("input", () => {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => { state.query = searchInput.value.trim(); renderTree(); }, 150);
+    searchTimer = setTimeout(() => {
+      state.query = searchInput.value.trim();
+      if (currentView === "map") updateMapSearch();
+      renderView();
+    }, 150);
   });
   document.getElementById("show-all-edges").addEventListener("change", (ev) => { state.showAll = ev.target.checked; renderArcs(); });
   document.getElementById("show-pre-existing").addEventListener("change", (ev) => {
@@ -614,7 +1259,7 @@
     const swatch = (cls, text) => el("span", {}, el("span", { class: "swatch " + cls }), text);
     document.getElementById("legend").replaceChildren(
       swatch("added", "added"), swatch("modified", "modified"), swatch("problem", "problem"), swatch("unchanged", "unchanged"),
-      el("span", { text: "arrows: red = introduced violation, orange = part of it, green = new, grey dashed = removed" }));
+      el("span", { text: "arrows point from importer to imported: red = introduced violation, orange = part of it, green = new, yellow = some imports added or removed (map), grey dashed = removed, light grey = unchanged" }));
   }
 
   function renderViolations() {
@@ -717,7 +1362,7 @@
   }
 
   function renderAll() {
-    renderTree();
+    renderView();
     renderDetails();
     renderViolations();
     renderFunctions();
@@ -725,6 +1370,7 @@
 
   computePins();
   state.expanded = defaultExpanded();
+  defaultMapOpen();
   renderHeader();
   renderLegend();
   renderAll();

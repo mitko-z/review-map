@@ -78,6 +78,15 @@ def test_report_is_self_contained_deterministic_and_pinned_by_csp(git_repo, tmp_
     assert run(git_repo, tmp_path)[1].read_text(encoding="utf-8") == html
 
 
+def test_report_opens_on_the_architecture_map_with_the_tree_as_second_view(git_repo, tmp_path):
+    make_branch(git_repo)
+    html = run(git_repo, tmp_path)[1].read_text(encoding="utf-8")
+    assert '<body data-view="map">' in html
+    assert re.search(r'<button id="tab-map"[^>]*aria-selected="true"', html)
+    assert re.search(r'<button id="tab-tree"[^>]*aria-selected="false"', html)
+    assert '<svg id="graph"' in html and 'id="map-panel" class="tree-only"' in html
+
+
 def test_embedded_json_cannot_break_out_of_its_script_element():
     payload = {"x": "</script><script>alert(1)</script> & \u2028 \udcff"}
     text = embed_json(payload)
