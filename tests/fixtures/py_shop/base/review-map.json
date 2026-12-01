@@ -1,0 +1,10 @@
+{
+  "crapThreshold": 30,
+  "layers": [
+    {"name": "api", "paths": ["shop/api/*"]},
+    {"name": "services", "paths": ["shop/services/*"]},
+    {"name": "db", "paths": ["shop/db/*"]},
+    {"name": "util", "paths": ["shop/util/*"]}
+  ],
+  "layerRule": "down"
+}

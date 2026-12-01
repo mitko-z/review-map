@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<style>{{STYLE}}</style>
+</head>
+<body data-view="map">
+<header id="top">
+  <h1 id="title">Review map</h1>
+  <div id="refs"></div>
+  <div id="summary" class="chips"></div>
+</header>
+<nav id="toolbar" aria-label="View options">
+  <div class="tabs" role="tablist" aria-label="View">
+    <button id="tab-map" type="button" role="tab" aria-selected="true">Map</button>
+    <button id="tab-tree" type="button" role="tab" aria-selected="false">Tree</button>
+  </div>
+  <input id="search" type="search" placeholder="Search modules, files, functions" aria-label="Search">
+  <label><input id="show-pre-existing" type="checkbox"> pre-existing problems</label>
+  <span class="controls map-only">
+    <label><input id="show-unchanged-edges" type="checkbox" checked> unchanged dependencies</label>
+    <button id="map-open-changes" type="button">Open changed modules</button>
+    <button id="map-collapse" type="button">Collapse all</button>
+    <button id="zoom-out" type="button" aria-label="Zoom out">&minus;</button>
+    <span id="zoom-level">100%</span>
+    <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
+    <button id="zoom-fit" type="button">Fit</button>
+  </span>
+  <span class="controls tree-only">
+    <label><input id="show-all-edges" type="checkbox"> all dependencies</label>
+    <button id="expand-all" type="button">Expand all</button>
+    <button id="reset-view" type="button">Reset view</button>
+  </span>
+  <span id="legend" class="legend"></span>
+</nav>
+<noscript><p class="notice">This report needs JavaScript to render. It makes no network requests.</p></noscript>
+<main id="workspace">
+  <section id="graph-panel" class="map-only" aria-label="Architecture map">
+    <svg id="graph" role="group" aria-label="Modules, files and their dependencies"></svg>
+  </section>
+  <section id="map-panel" class="tree-only" aria-label="Structure tree">
+    <div id="map"><svg id="arcs" aria-hidden="true"></svg><div id="tree" role="tree" tabindex="0"></div></div>
+  </section>
+  <aside id="details" aria-live="polite"></aside>
+</main>
+<section id="violations-section"><h2>Layering violations</h2><div id="violations"></div></section>
+<section id="functions-section"><h2>Changed functions</h2><div id="functions"></div></section>
+<section id="availability-section"><h2>Metric availability per language</h2><div id="availability"></div></section>
+<section id="unanalyzed-section"><h2>Changed files not analyzed</h2><div id="unanalyzed"></div></section>
+<footer>
+  <h2>Known limitations</h2>
+  <ul id="limitations"></ul>
+  <p id="generator"></p>
+</footer>
+<script type="application/json" id="review-data">{{DATA}}</script>
+<script>{{SCRIPT}}</script>
+</body>
+</html>
